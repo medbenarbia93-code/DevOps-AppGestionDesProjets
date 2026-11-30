@@ -33,5 +33,22 @@ pipeline {
             }
         }
 
+        stage('Docker Push') {
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'dockerhub-medben93', usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_TOKEN')]) {
+                    sh '''
+                        set +x
+                        export DOCKER_CONFIG="$(mktemp -d)"
+                        trap 'rm -rf "$DOCKER_CONFIG"' 0
+                        printf '%s' "$DOCKER_TOKEN" | docker login -u "$DOCKER_USER" --password-stdin
+                        docker tag "appgestion-backend:$BUILD_NUMBER" "$DOCKER_USER/appgestion-backend:$BUILD_NUMBER"
+                        docker tag "appgestion-frontend:$BUILD_NUMBER" "$DOCKER_USER/appgestion-frontend:$BUILD_NUMBER"
+                        docker push "$DOCKER_USER/appgestion-backend:$BUILD_NUMBER"
+                        docker push "$DOCKER_USER/appgestion-frontend:$BUILD_NUMBER"
+                    '''
+                }
+            }
+        }
+
     }
 }
