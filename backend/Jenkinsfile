@@ -3,6 +3,7 @@ pipeline {
 
     options {
         skipDefaultCheckout()
+        disableConcurrentBuilds()
     }
 
     tools {
@@ -18,18 +19,17 @@ pipeline {
             }
         }
 
-        stage('Compile') {
+        stage('Build & Test Maven') {
             steps {
                 dir('backend') {
-                    sh 'mvn compile'
+                    sh 'mvn -B clean verify'
                 }
             }
         }
 
         stage('Docker Build') {
             steps {
-                sh 'docker build -t appgestion-backend:${BUILD_NUMBER} ./backend'
-                sh 'docker build -t appgestion-frontend:${BUILD_NUMBER} ./frontend'
+                sh 'docker build -t backend-app:latest ./backend'
             }
         }
 
@@ -41,14 +41,91 @@ pipeline {
                         export DOCKER_CONFIG="$(mktemp -d)"
                         trap 'rm -rf "$DOCKER_CONFIG"' 0
                         printf '%s' "$DOCKER_TOKEN" | docker login -u "$DOCKER_USER" --password-stdin
-                        docker tag "appgestion-backend:$BUILD_NUMBER" "$DOCKER_USER/appgestion-backend:$BUILD_NUMBER"
-                        docker tag "appgestion-frontend:$BUILD_NUMBER" "$DOCKER_USER/appgestion-frontend:$BUILD_NUMBER"
-                        docker push "$DOCKER_USER/appgestion-backend:$BUILD_NUMBER"
-                        docker push "$DOCKER_USER/appgestion-frontend:$BUILD_NUMBER"
+                        docker tag backend-app:latest medben93/backend-app:latest
+                        docker push medben93/backend-app:latest
                     '''
                 }
             }
         }
 
+        stage('Deploy MySQL') {
+            steps {
+                withCredentials([string(credentialsId: 'mysql-cd-password', variable: 'DB_PASS')]) {
+                    sh '''
+                        set +x
+                        docker network inspect backend-cd-net >/dev/null 2>&1 || docker network create backend-cd-net
+                        docker volume create backend-cd-mysql-data >/dev/null
+                        if docker container inspect mysql >/dev/null 2>&1; then
+                            docker start mysql >/dev/null || true
+                        else
+                            docker run -d --name mysql --network backend-cd-net \
+                                -v backend-cd-mysql-data:/var/lib/mysql \
+                                -e MYSQL_ROOT_PASSWORD="$DB_PASS" \
+                                -e MYSQL_DATABASE=test_db \
+                                -e MYSQL_USER=devops \
+                                -e MYSQL_PASSWORD="$DB_PASS" \
+                                mysql:8.0
+                        fi
+                        i=0
+                        until docker exec mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -h 127.0.0.1 -u "$MYSQL_USER" "$MYSQL_DATABASE" -e "SELECT 1" >/dev/null 2>&1'; do
+                            i=$((i+1))
+                            if [ "$i" -ge 60 ]; then
+                                docker logs --tail 80 mysql
+                                exit 1
+                            fi
+                            sleep 2
+                        done
+                        echo 'MySQL is ready'
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy Backend') {
+            steps {
+                withCredentials([
+                    usernamePassword(credentialsId: 'dockerhub-medben93', usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_TOKEN'),
+                    string(credentialsId: 'mysql-cd-password', variable: 'DB_PASS')
+                ]) {
+                    sh '''
+                        set +x
+                        export DOCKER_CONFIG="$(mktemp -d)"
+                        trap 'rm -rf "$DOCKER_CONFIG"' 0
+                        printf '%s' "$DOCKER_TOKEN" | docker login -u "$DOCKER_USER" --password-stdin
+                        if docker container inspect backend-app >/dev/null 2>&1; then
+                            docker stop backend-app >/dev/null 2>&1 || true
+                            docker rm backend-app
+                        fi
+                        docker pull medben93/backend-app:latest
+                        docker run -d --name backend-app --network backend-cd-net \
+                            -p 8085:8080 \
+                            -e SPRING_DATASOURCE_URL='jdbc:mysql://mysql:3306/test_db?createDatabaseIfNotExist=true' \
+                            -e SPRING_DATASOURCE_USERNAME=devops \
+                            -e SPRING_DATASOURCE_PASSWORD="$DB_PASS" \
+                            medben93/backend-app:latest
+                    '''
+                }
+            }
+        }
+
+        stage('Verify Deployment') {
+            steps {
+                sh '''
+                    i=0
+                    until curl -fsS http://127.0.0.1:8085/projet/all >/dev/null 2>&1; do
+                        i=$((i+1))
+                        if [ "$i" -ge 45 ]; then
+                            docker ps
+                            docker logs backend-app
+                            exit 1
+                        fi
+                        sleep 2
+                    done
+                    docker ps
+                    docker logs backend-app
+                    echo 'Backend API ready on port 8085'
+                '''
+            }
+        }
     }
 }
