@@ -25,5 +25,13 @@ pipeline {
                 }
             }
         }
+
+        stage('Docker Build') {
+            steps {
+                sh 'docker build -t appgestion-backend:${BUILD_NUMBER} ./backend'
+                sh 'docker build -t appgestion-frontend:${BUILD_NUMBER} ./frontend'
+            }
+        }
+
     }
 }
